@@ -8,6 +8,7 @@ Date: March 2025
 """
 
 import os
+from xml.parsers.expat import model
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
@@ -17,6 +18,8 @@ import time
 import argparse
 import json
 import sys
+
+import torch.quantization as tq
 
 # Add the parent directory to Python's path to find the config module
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -77,10 +80,82 @@ def load_model_and_config(model_path):
         conv_channels=conv_channels,
         use_batch_norm=use_batch_norm
     )
-    
+    """
+    #######################
+    #Modello quantizzato
+    #######################
+
+    # 3. Imposta in modalità eval
+    model.eval()
+
+    # 4. Fonde i layer del preprocessor
+    model.preprocessor.fuse_mobilenet()
+
+    # 5. Imposta qconfig SOLO sul preprocessor
+    model.preprocessor.mobilenet.qconfig = tq.get_default_qconfig("fbgemm")
+
+    # 6. Prepara e converte SOLO il preprocessor
+    tq.prepare(model.preprocessor.mobilenet, inplace=True)
+    tq.convert(model.preprocessor.mobilenet, inplace=True)
+
+    # 7. Carica lo stato salvato
+    state_dict = torch.load(model_path)
+    model.load_state_dict(state_dict)
+
+    # 8. Sposta tutto su CPU
+    model.to("cpu")
+    ########################
+    """
     # Load weights
+    #model_fp.load_state_dict(checkpoint['model_state_dict'])
     model.load_state_dict(checkpoint['model_state_dict'])
+    model.to("cpu")
+
+    """
+    Quantizzazione dinamica dell'intero modello
+    # Quantize (remove if not needed)
+    model = tq.quantize_dynamic(
+    model_fp,
+    {torch.nn.Linear, torch.nn.Conv2d},
+    dtype=torch.qint8
+    )
+    ########################
+    """
+    # Quantize static (remove if not needed)
+    val_transform = transforms.Compose([
+        transforms.Resize((224, 224)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+    ])
+
+    test_dir = "C:\\Users\\Daniele\\Documents\\vscode\\cnn-kan-image\\data\\processed\\vww_subset\\test"
+
+    test_dataset = datasets.ImageFolder(test_dir, transform=val_transform)
+    test_loader = DataLoader(
+        test_dataset, 
+        batch_size=32, #args.batch_size, 
+        shuffle=False,
+        num_workers=min(os.cpu_count(), 4)
+    )
+
+    model.preprocessor.quantize_mobilenet(test_loader)
+    ###########################
+
+    total_params = sum(p.numel() for p in model.parameters())
+    total_bytes = sum(p.element_size() * p.numel() for p in model.parameters())
+    size_mb = total_bytes / (1024 * 1024)
+    print(f"🧠 Parametri totali: {total_params}")
+    print(f"📦 Dimensione stimata in memoria: {size_mb:.2f} MB")
+    print("Quantization done.")
     
+    #print("Prima:")
+    #print(model_fp.preprocessor.projector[0])
+    #print(model_fp)
+    print("Dopo:")
+    #print(model.preprocessor.projector[0]) 
+    print(model)
+    
+
     # Extract additional info
     try:
         best_epoch = checkpoint.get('epoch', 0)
