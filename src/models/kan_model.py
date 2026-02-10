@@ -16,17 +16,9 @@ Date: September 2025
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from kan import KAN
+from kan_patched import KAN
 import numpy as np
 import torchvision
-
-from torch.quantization import fuse_modules
-
-from torchvision.ops.misc import SqueezeExcitation # Modulo originale
-
-from torchvision.ops.misc import ConvNormActivation
-import torch.quantization
-import torch.nn as nn
 
 class StochasticDepth(nn.Module):
     """
@@ -91,12 +83,12 @@ class MobileNetV3LitePreprocessor(nn.Module):
     Leverages pretrained MobileNetV3 Lite for efficient feature extraction.
     """
     def __init__(self, output_features=48,  
-                 pretrained=True, freeze_mobilenet=True):
+                 pretrained=True, freeze_mobilenet=True, width_mult=1.0):
         super(MobileNetV3LitePreprocessor, self).__init__()
         
         # Load pretrained MobileNetV3 model
         # self.mobilenet = torchvision.models.mobilenet_v2(pretrained=pretrained)        
-        self.mobilenet = torchvision.models.mobilenet_v3_small(pretrained=pretrained)
+        self.mobilenet = torchvision.models.mobilenet_v3_small(pretrained=pretrained, width_mult=width_mult)
         self.mobilenet.classifier = nn.Sequential()  # Rimuove il classificatore
 
         # Freeze MobileNetV3 parameters if specified
@@ -106,7 +98,8 @@ class MobileNetV3LitePreprocessor(nn.Module):
         
         # Final feature dimension after MobileNetV3
         mobilenet_output_dim = 576  # MobileNetV3 Lite final feature dimension
-        
+        mobilenet_output_dim = int(mobilenet_output_dim * width_mult) # Adjust for width multiplier
+
         # Linear projection to desired output feature size
         self.projector = nn.Sequential(
             nn.Linear(mobilenet_output_dim, output_features),
@@ -115,7 +108,7 @@ class MobileNetV3LitePreprocessor(nn.Module):
         )
         
     def forward(self, x):
-        # MobileNetV3 expects 3 channels, but input might be 1 or 3.
+        # MobileNetV2 expects 3 channels, but input might be 1 or 3.
         # If input_channels is 1, we need to convert to 3 channels.
         if x.size(1) == 1:
             # Convert grayscale to RGB
@@ -124,29 +117,6 @@ class MobileNetV3LitePreprocessor(nn.Module):
         # features should be [batch, 1280]
         return self.projector(features)
 
-class QuantizableSqueezeExcitation(SqueezeExcitation):
-    """
-    Wrapper del modulo SE per inserire DQ/Q attorno alle operazioni non supportate 
-    dalla quantizzazione per evitare l'errore 'empty_strided'.
-    """
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        # Aggiungiamo gli Stub che non vengono salvati come parametri, 
-        # ma sono moduli necessari per la corretta gestione del flusso.
-        self.quant = torch.quantization.QuantStub()
-        self.dequant = torch.quantization.DeQuantStub()
-
-    def forward(self, x):
-        # 1. Dequantizza l'input del blocco SE (da qint8 a FP32)
-        x = self.dequant(x) 
-        
-        # 2. Esegui la logica SE in FP32 (qui avviene l'operazione problematica)
-        x = super().forward(x)
-        
-        # 3. Riquantizza l'output del blocco SE (da FP32 a qint8)
-        x = self.quant(x)
-        return x
-    
 class MobileNetV3LitePreprocessorQuantized(nn.Module):
     """
     Preprocessing module using MobileNetV3 Lite to convert image features to format suitable for KAN.
@@ -158,7 +128,7 @@ class MobileNetV3LitePreprocessorQuantized(nn.Module):
         
         # Load pretrained MobileNetV3 model
         # self.mobilenet = torchvision.models.mobilenet_v2(pretrained=pretrained)        
-        self.mobilenet = torchvision.models.mobilenet_v3_small(weights=torchvision.models.MobileNet_V3_Small_Weights.IMAGENET1K_V1)
+        self.mobilenet = torchvision.models.mobilenet_v3_small(pretrained=pretrained)
         self.mobilenet.classifier = nn.Sequential()  # Rimuove il classificatore
 
         # Strato di dequantizzazione per l'interfaccia ibrida
@@ -173,10 +143,23 @@ class MobileNetV3LitePreprocessorQuantized(nn.Module):
             nn.BatchNorm1d(output_features),
             nn.ReLU(inplace=True)
         )
+
+        # Quantizzazione dinamica
+        #self.mobilenet = torch.quantization.quantize_dynamic(
+        #    mobilenet_fp32, {torch.nn.Linear}, dtype=torch.qint8
+        #)
+
+        self.freeze_mobilenet = freeze_mobilenet
+        self.is_qat_prepared = False
+
+        # Freeze MobileNetV3 parameters if specified
+        #if freeze_mobilenet:
+        #    for param in self.mobilenet.parameters():
+        #        param.requires_grad = False
         
         
     def forward(self, x):
-        # MobileNetV3 expects 3 channels, but input might be 1 or 3.
+        # MobileNetV2 expects 3 channels, but input might be 1 or 3.
         # If input_channels is 1, we need to convert to 3 channels.
         if x.size(1) == 1:
             # Convert grayscale to RGB
@@ -185,165 +168,93 @@ class MobileNetV3LitePreprocessorQuantized(nn.Module):
         # features should be [batch, 1280]
         return self.projector(features)
     
-
-    def quantize_mobilenet(self, calibration_dataloader: torch.utils.data.DataLoader = None, load_only: bool = False):
-        """
-        Esegue la Quantizzazione Statica (PTQ) su self.mobilenet, 
-        sostituendolo con una versione qint8 calibrata.
-        
-        Richiede un DataLoader di calibrazione.
-        """
-        
-        # Controlla se è già stato quantizzato per evitare di farlo due volte
-        if hasattr(self, '_mobilenet_is_quantized') and self._mobilenet_is_quantized:
-            print("⚠️ self.mobilenet è già quantizzato.")
+    def prepare_for_qat(self):
+        """Prepara MobileNetV3 per la Quantization-Aware Training (QAT) e la congela."""
+        if self.is_qat_prepared:
+            print("Il modello è già preparato per QAT.")
             return
 
-        if not load_only and not calibration_dataloader:
-            raise ValueError("È richiesto un DataLoader di calibrazione per la PTQ completa.")            
+        # 1. Fusione degli strati (Cruciale per la quantizzazione)
+        # MobileNetV3 ha un metodo 'fuse_model'
+        self.mobilenet.fuse_model()
         
-        self._replace_se_blocks(self.mobilenet)
-
-        print("Inizio PTQ Statica per self.mobilenet...")
-        self.eval() # Imposta l'intero modello in modalità eval
-
-        # --- 1. Fusione Manuale (Passaggio Critico) ---
-        # Applica la fusione direttamente all'attributo FP32
-        self._fuse_mobilenet_manual(self.mobilenet)
-
-        # --- 2. Preparazione (Wrapper) ---
-        # Avvolgiamo self.mobilenet in un nn.Sequential che include 
-        # gli Stub. Questo modulo wrapper sostituirà self.mobilenet.
-        # Mantiene un'interfaccia FP32 -> qint8 -> FP32.
+        # 2. Imposta il qconfig QAT (per qint8)
+        qconfig_qat = torch.quantization.get_default_qat_qconfig('fbgemm')
         
-        mobilenet_wrapper = nn.Sequential(
-            torch.quantization.QuantStub(),  # Da FP32 a qint8
-            self.mobilenet,                  # Il modello fuso
-            torch.quantization.DeQuantStub() # Da qint8 a FP32
-        )
+        # 3. Assegna i qconfig: MobileNet per QAT, Proiettore escluso
+        self.mobilenet.qconfig = qconfig_qat
+        # Il qconfig è None per default per i moduli senza, ma lo impostiamo qui per chiarezza
+        self.projector.qconfig = None 
         
-        mobilenet_wrapper.eval()
-        
-        # Configura per la quantizzazione qint8 (fbgemm per CPU x86)
-        #mobilenet_wrapper.qconfig = torch.quantization.get_default_qconfig('qnnpack')
-        mobilenet_wrapper.qconfig = torch.quantization.get_default_qconfig('fbgemm')
-        
-        if not load_only:
-            # Inserisce gli osservatori
-            torch.quantization.prepare(mobilenet_wrapper, inplace=True)
+        # 4. Applica la preparazione QAT al modulo completo
+        torch.quantization.prepare_qat(self, inplace=True)
+        self.is_qat_prepared = True
 
-            # --- 3. Calibrazione ---
-            print("Inizio Calibrazione...")
-            with torch.no_grad():            
-                for i, (inputs, _) in enumerate(calibration_dataloader):
-                    print(".", end="", flush=True)
-                    # Assumiamo che il dataloader fornisca l'input (ignora le etichette)
-                    input_tensor = inputs[0] if isinstance(inputs, (tuple, list)) else inputs
-                    mobilenet_wrapper(input_tensor)
-                    if i >= 100:  # usa solo i primi 100 batch
-                        break    
-
-            print("✅ Calibrazione completata.")
-
-            # --- 4. Conversione e Sostituzione ---
-            # Converti il wrapper (e il mobilenet interno) in qint8
-            torch.quantization.convert(mobilenet_wrapper, inplace=True)
+        # 5. Congelamento dei parametri QAT di MobileNetV3
+        if self.freeze_mobilenet:
+            self.freeze_mobilenet_parameters()
+            
+        print("Modello preparato per QAT ibrido. Pronto per l'addestramento.")
         
-            print("🚀 self.mobilenet convertito in qint8 (PTQ) e congelato.")
+    def freeze_mobilenet_parameters(self):
+        """Congela i pesi di MobileNetV3 per l'addestramento ibrido."""
+        if self.is_qat_prepared:
+            for name, param in self.mobilenet.named_parameters():
+                param.requires_grad = False
+            print("Parametri MobileNetV3 (QAT) congelati. Solo il Proiettore è addestrabile.")
         else:
-            torch.quantization.prepare(mobilenet_wrapper, inplace=True)
-            torch.quantization.convert(mobilenet_wrapper, inplace=True)
-            print("🚀 self.mobilenet convertito in qint8 (PTQ) senza pesi")
+            print("Prima devi chiamare prepare_for_qat().")
 
-        # Sostituisci l'attributo FP32 con il nuovo wrapper quantizzato
-        self.mobilenet = mobilenet_wrapper
-        self._mobilenet_is_quantized = True # Imposta un flag
+    def convert_to_quantized(self):
+        """Converte il modello QAT addestrato nella versione finale quantizzata (qint8)."""
+        if not self.is_qat_prepared:
+             raise RuntimeError("Prima devi chiamare prepare_for_qat() e addestrare il modello.")
+
+        # Imposta la modalità valutazione (necessaria per convert)
+        self.eval() 
         
-        # --- 5. Congelamento ---
-        # Congela i parametri del modulo appena quantizzato
-        for param in self.mobilenet.parameters():
-            param.requires_grad = False
-
-        if load_only:
-            print("Struttura quantizzata PTQ ricreata, pronta per caricare i pesi.")    
+        # Converti il modello. Gli strati con qconfig=None rimangono FP32
+        torch.quantization.convert(self, inplace=True)
+        self.is_qat_prepared = False
         
+        print("Conversione finale in MobileNetV3 (qint8) + Proiettore (FP32) completata.")
 
-    def _fuse_mobilenet_manual(self, model: nn.Module) -> None:
+    def quantize_mobilenet_ptq(calibration_dataloader, pretrained=True):
         """
-        Metodo helper per la fusione manuale di MobileNetV3 Small standard.
-        Cerca tutti i blocchi ConvBNActivation e li fonde.
+        Esegue la Quantizzazione Post-Addestramento (PTQ) su MobileNetV3 Small.
         """
-        print("Inizio fusione manuale (necessaria per PTQ)...")
+        print("Inizio PTQ per MobileNetV3 Small...")
         
-        # Naviga ricorsivamente nei moduli del modello
-        for module in model.modules():
-            # Cerca il blocco 'ConvNormActivation' specifico di torchvision
-            if type(module) is ConvNormActivation:
-                # ConvNormActivation è un nn.Sequential("0": Conv, "1": BN, "2": Activation)
-
-                # Fonde sempre Conv e BN
-                modules_to_fuse = ['0', '1']
-                
-                # Se l'attivazione è una ReLU, fonde anche quella (Conv+BN+ReLU)
-                if len(module) == 3 and type(module[2]) is nn.ReLU:
-                    modules_to_fuse.append('2')
-                
-                # Applica la fusione
-                torch.quantization.fuse_modules(module, modules_to_fuse, inplace=True)
-                
-        print("✅ Fusione manuale completata.")
-
-    def _replace_se_blocks(self, module):
-        """
-        Sostituisce ricorsivamente i moduli SqueezeExcitation (SE) con la versione QuantizableSE.
-        Utilizza la tecnica del modulo genitore con named_modules() per una navigazione sicura.
+        # 1. Carica il modello FP32 base
+        mobilenet_fp32 = torchvision.models.mobilenet_v3_small(pretrained=pretrained)
+        mobilenet_fp32.classifier = nn.Sequential() # Rimuove il classificatore
+        mobilenet_fp32.eval()
         
-        Il modulo 'self' è il Preprocessor (il contenitore di self.mobilenet).
-        Il modulo 'module' inizialmente è self.mobilenet.
-        """
+        # 2. Fusione e Preparazione
+        mobilenet_fp32.fuse_model()
+        qconfig = torch.quantization.get_default_qconfig('fbgemm') # qint8 per CPU
+        mobilenet_fp32.qconfig = qconfig
         
-        # 1. Iterazione sicura su tutti i sottomoduli
-        for name, child in module.named_modules():
-            
-            # Ignora il modulo radice ('')
-            if not name:
-                continue
-            
-            # 2. Trovato l'SE originale e non ancora sostituito
-            if isinstance(child, SqueezeExcitation) and not isinstance(child, QuantizableSqueezeExcitation):
-                
-                print(f"Sostituzione SE trovata in {name}")
-                
-                scale_activation_class = type(child.scale_activation)
-
-                # --- CORREZIONE CRITICA: Estrazione parametri da Conv2d ---
-                input_c = child.fc1.in_channels
-                squeeze_c = child.fc1.out_channels
-
-                new_se = QuantizableSqueezeExcitation(
-                    input_channels=input_c,
-                    squeeze_channels=squeeze_c,
-                    scale_activation=scale_activation_class
-                )
-                
-                # Copia i pesi
-                new_se.fc1.load_state_dict(child.fc1.state_dict())
-                new_se.fc2.load_state_dict(child.fc2.state_dict())
-                
-                # 3. Sostituzione tramite il modulo genitore
-                
-                # Trova il modulo genitore (es: InvertedResidual)
-                parts = name.rsplit('.', 1)
-                parent_name, child_name = parts[0], parts[1]
-                
-                parent_module = module
-                for part in parent_name.split('.'):
-                    parent_module = getattr(parent_module, part)
-                
-                # Sostituisci il modulo nel genitore
-                setattr(parent_module, child_name, new_se)
-                
-                print(f"✅ Sostituito {name}.")
+        model_prepared = torch.quantization.prepare(mobilenet_fp32, inplace=False)
+        
+        # 3. Calibrazione
+        print("Inizio Calibrazione...")
+        with torch.no_grad():
+            for inputs in calibration_dataloader:
+                # Assicurati che l'input sia nel formato corretto [B, C, H, W]
+                # Assumiamo che il dataloader fornisca il tensore di input direttamente o come primo elemento.
+                if isinstance(inputs, (tuple, list)):
+                    input_tensor = inputs[0] 
+                else:
+                    input_tensor = inputs
+                _ = model_prepared(input_tensor)
+        print("Calibrazione completata.")
+    
+        # 4. Conversione finale a qint8
+        model_quantized = torch.quantization.convert(model_prepared, inplace=False)
+        print("PTQ completata. MobileNetV3 convertita in qint8.")
+    
+        return model_quantized
 
 """
 class ImagePreprocessor(nn.Module):
@@ -497,7 +408,8 @@ class KANImageClassifier(nn.Module):
     def __init__(self, input_channels=3, img_size=224, num_classes=2, feature_dim=48, 
                  kan_hidden_dims=[24, 12], kan_grid=4, kan_degree=3, conv_channels=[16, 32, 64],
                  use_batch_norm=True, dropout_rate=0.1, activation_l1=0.0, 
-                 stochastic_depth_rate=0.0, seed=42):
+                 stochastic_depth_rate=0.0, seed=42, preprocessor_type='mobilenetv3_small', width_mult=1.0,
+                 preprocessor_freeze=True, preprocessor_pretrained=True):
         super(KANImageClassifier, self).__init__()
         
         self.input_channels = input_channels
@@ -523,15 +435,20 @@ class KANImageClassifier(nn.Module):
         # Structure is fixed due to pretrained model
         # Adaptation layer to project to feature_dim is needed to be trained
         
-        #self.preprocessor = MobileNetV2Preprocessor(
-        #    output_features=feature_dim,
-        #)
-        #self.preprocessor = MobileNetV3LitePreprocessor(
-        #    output_features=feature_dim,
-        #)
-        self.preprocessor = MobileNetV3LitePreprocessorQuantized(
-            output_features=feature_dim
-        )
+        if preprocessor_type == 'mobilenetv2':
+            self.preprocessor = MobileNetV2Preprocessor(
+            output_features=feature_dim,
+            )
+        elif preprocessor_type == 'mobilenetv3_small':
+            self.preprocessor = MobileNetV3LitePreprocessor(
+                output_features=feature_dim, width_mult=width_mult, 
+                pretrained=preprocessor_pretrained, 
+                freeze_mobilenet=preprocessor_pretrained
+            )
+        elif preprocessor_type == 'mobilenetv3_small_quantized':
+            self.preprocessor = MobileNetV3LitePreprocessorQuantized(
+            output_features=feature_dim,
+            )
 
         # KAN network for classification with regularization
         kan_width = [feature_dim] + kan_hidden_dims + [num_classes]

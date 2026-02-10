@@ -8,8 +8,17 @@ Date: March 2025
 """
 
 import os
-from xml.parsers.expat import model
 import torch
+
+from pathlib import Path
+
+def get_device():
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
 import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -18,8 +27,6 @@ import time
 import argparse
 import json
 import sys
-
-import torch.quantization as tq
 
 # Add the parent directory to Python's path to find the config module
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -47,9 +54,12 @@ from utils.visualization import plot_confusion_matrix, show_misclassified
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import get_experiment_paths, get_experiment_name, DATASET_CONFIG, KAN_CONFIG, PREPROCESSOR_CONFIG
 
-def load_model_and_config(model_path):
+def load_model_and_config(model_path, device):
     """Load trained model and its configuration from checkpoint"""
-    checkpoint = torch.load(model_path)
+    model_path = Path(model_path)
+
+    # ВАЖНО: всегда грузим на CPU, чтобы не падать на чужих CUDA-чекпоинтах
+    checkpoint = torch.load(model_path, map_location=torch.device("cpu"))
     
     # Extract model configuration from checkpoint
     model_info = checkpoint.get('model_info', {})
@@ -67,7 +77,9 @@ def load_model_and_config(model_path):
     degree = kan_config.get('degree', KAN_CONFIG['degree'])
     conv_channels = preprocessor_config.get('conv_channels', PREPROCESSOR_CONFIG['conv_channels'])
     use_batch_norm = preprocessor_config.get('use_batch_norm', PREPROCESSOR_CONFIG['use_batch_norm'])
-    
+    preprocessor_type = preprocessor_config.get('preprocessor_type', PREPROCESSOR_CONFIG['preprocessor_type'])
+    width_mult = preprocessor_config.get('width_mult', PREPROCESSOR_CONFIG.get('width_mult', 1.0))
+
     # Create model with the same architecture
     model = KANImageClassifier(
         input_channels=3,
@@ -78,90 +90,25 @@ def load_model_and_config(model_path):
         kan_grid=grid,
         kan_degree=degree,
         conv_channels=conv_channels,
-        use_batch_norm=use_batch_norm
+        use_batch_norm=use_batch_norm,
+        preprocessor_type=preprocessor_type,
+        width_mult=width_mult,
+        preprocessor_pretrained=False,
     )
-    """
-    #######################
-    #Modello quantizzato
-    #######################
-
-    # 3. Imposta in modalità eval
-    model.eval()
-
-    # 4. Fonde i layer del preprocessor
-    model.preprocessor.fuse_mobilenet()
-
-    # 5. Imposta qconfig SOLO sul preprocessor
-    model.preprocessor.mobilenet.qconfig = tq.get_default_qconfig("fbgemm")
-
-    # 6. Prepara e converte SOLO il preprocessor
-    tq.prepare(model.preprocessor.mobilenet, inplace=True)
-    tq.convert(model.preprocessor.mobilenet, inplace=True)
-
-    # 7. Carica lo stato salvato
-    state_dict = torch.load(model_path)
+    
+    # Load weights
+    state_dict = checkpoint.get('model_state_dict', checkpoint)
     model.load_state_dict(state_dict)
 
-    # 8. Sposta tutto su CPU
-    model.to("cpu")
-    ########################
-    """
-    # Load weights
-    #model_fp.load_state_dict(checkpoint['model_state_dict'])
-    model.load_state_dict(checkpoint['model_state_dict'])
-    model.to("cpu")
-
-    """
-    Quantizzazione dinamica dell'intero modello
-    # Quantize (remove if not needed)
-    model = tq.quantize_dynamic(
-    model_fp,
-    {torch.nn.Linear, torch.nn.Conv2d},
-    dtype=torch.qint8
-    )
-    ########################
-    """
-    # Quantize static (remove if not needed)
-    val_transform = transforms.Compose([
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-    ])
-
-    test_dir = "C:\\Users\\Daniele\\Documents\\vscode\\cnn-kan-image\\data\\processed\\vww_subset\\test"
-
-    test_dataset = datasets.ImageFolder(test_dir, transform=val_transform)
-    test_loader = DataLoader(
-        test_dataset, 
-        batch_size=32, #args.batch_size, 
-        shuffle=False,
-        num_workers=min(os.cpu_count(), 4)
-    )
-
-    model.preprocessor.quantize_mobilenet(test_loader)
-    ###########################
-
-    total_params = sum(p.numel() for p in model.parameters())
-    total_bytes = sum(p.element_size() * p.numel() for p in model.parameters())
-    size_mb = total_bytes / (1024 * 1024)
-    print(f"🧠 Parametri totali: {total_params}")
-    print(f"📦 Dimensione stimata in memoria: {size_mb:.2f} MB")
-    print("Quantization done.")
+    # Переносим модель на нужное устройство (cuda / cpu / mps)
+    model = model.to(device)
     
-    #print("Prima:")
-    #print(model_fp.preprocessor.projector[0])
-    #print(model_fp)
-    print("Dopo:")
-    #print(model.preprocessor.projector[0]) 
-    print(model)
-    
-
     # Extract additional info
     try:
         best_epoch = checkpoint.get('epoch', 0)
         best_accuracy = checkpoint.get('val_acc', checkpoint.get('accuracy', 0))
         history = checkpoint.get('history', {})
-    except:
+    except Exception:
         best_epoch = 0
         best_accuracy = 0
         history = {}
@@ -176,7 +123,6 @@ def load_model_and_config(model_path):
         'grid': grid,
         'degree': degree
     }
-
 
 def save_model_analysis(model, model_config, save_dir, inference_results=None, metrics=None):
     """
@@ -214,7 +160,8 @@ def save_model_analysis(model, model_config, save_dir, inference_results=None, m
         f.write("### Preprocessing Network\n\n")
         f.write(f"- Input channels: 3\n")
         f.write(f"- Feature dimension: {model_config['feature_dim']}\n")
-        
+        #f.write(f"- Preprocessor type: {model_config['preprocessor_type']}\n")
+
         # Check if 'conv_channels' exists in model_config before accessing it
         if 'conv_channels' in model_config:
             f.write(f"- Convolutional channels: {model_config['conv_channels']}\n")
@@ -456,16 +403,17 @@ def main():
             print("Please specify --model_path or train a model first")
             return
     
-    # Load model and configuration
-    model, model_config = load_model_and_config(model_path)
-    model = model.to(device)
+    # Load model and configuration 
+    model, model_config = load_model_and_config(model_path, device=device)
     model.eval()
+
     
     # Print model info
     print("\nModel Information:")
     print(f"Model path: {model_path}")
     print(f"Best epoch: {model_config['best_epoch']}")
     print(f"Best validation accuracy: {model_config['best_accuracy']:.2f}%")
+    #print(f"Preprocessor type: {model_config['preprocessor_type']}")
     print(f"Image size: {model_config['img_size']}x{model_config['img_size']}")
     print(f"Feature dimension: {model_config['feature_dim']}")
     print(f"KAN hidden dimensions: {model_config['hidden_dims']}")

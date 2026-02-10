@@ -23,13 +23,17 @@ ENV/
 .idea/
 
 # Model checkpoints and experimental data
-experiment_data/
-*.pt
-*.pth
+# experiment_data/
+# *.pt
+# *.pth
 
 # Dataset files
 data/raw/
 data/processed/
+experiment_data/
+tflite_models/
+model/
+quantized_models/
 
 # Logs
 logs/
