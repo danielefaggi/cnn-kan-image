@@ -1,16 +1,17 @@
-# KAN-based Person Detection for IoT Devices (v2)
+# KAN-based Person Detection for IoT Devices (derived from v2)
 
 A reproducible pipeline for **person detection on IoT devices** using a hybrid architecture:
 a lightweight pretrained CNN (MobileNetV3) as a feature extractor and a
 Kolmogorov–Arnold Network (KAN) as the classifier.
 
-This branch (**v2**) extends the original project with:
+This project derives from branch (**v2**) of the project which extends further the original project with:
 
 - a **clean training & analysis pipeline**,
 - **hybrid INT8 quantization** (CNN in int8, KAN in fp32),
 - optional **pruning experiments**,
 - **Pareto analysis** for size–accuracy trade-offs,
 - reproducible comparison between **supervisor** and **student** models.
+- conversion and quantization to **tflite** 
 
 ---
 
@@ -22,6 +23,7 @@ suitable for memory-constrained IoT devices (e.g., embedded boards, gateways).
 Key ideas:
 
 - Use a **pretrained MobileNetV3** as a lightweight feature extractor.
+- use a retrained **MobileNetV3** with_mult of various values as feature extractor.
 - Use a **KAN classifier** on top of CNN features to improve expressiveness.
 - Apply **hybrid quantization** to compress the CNN part to INT8 while keeping KAN
   in FP32, ensuring stable inference.
