@@ -51,7 +51,7 @@ Key ideas:
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11.x
 - PyTorch 2.0+ and torchvision
 - CUDA-capable GPU (optional but recommended for training)
 - See `requirements.txt` for the full list of dependencies
@@ -61,6 +61,20 @@ Install dependencies (after creating and activating a virtual environment):
 ```bash
 pip install -r requirements.txt
 ```
+
+In order to install the dependencies and resolve conflicts between tf2onnx and protobuf, run the following script:
+
+```bash
+./install_requirements.sh
+```
+
+or
+
+```bash
+install_requirements.bat
+```
+
+on Windows.
 
 ---
 
@@ -357,11 +371,8 @@ Please note that quantization retains some weight in int64 format in kan layers.
 For a fresh clone:
 
 ```bash
-git clone https://github.com/danielefaggi/kan-image-iot.git
-cd kan-image-iot
-
-# Switch to the v2 branch
-git checkout v2
+git clone https://github.com/danielefaggi/cnn-kan-image.git
+cd cnn-kan-image
 
 # Setup environment
 python -m venv venv
@@ -373,6 +384,22 @@ venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
+In order to install the dependencies and resolve conflicts between tf2onnx and protobuf, run the following script:
+
+```bash
+./install_requirements.sh
+```
+
+or
+
+```bash
+install_requirements.bat
+```
+
+on Windows.
+
+Setup config.py by editing the `config.py` with your desired configuration.
+
 Then follow the steps:
 
 - `python scripts/download_dataset.py`
@@ -382,6 +409,8 @@ Then follow the steps:
 - `python scripts/quantize_hybrid_manual.py` ...
 - `python scripts/pareto_summary.py`
 
+- `python scripts/convert_to_tflite.py --force_config --quantize int8`
+- `python scripts/test_tflite.py` 
 ---
 
 ## License
@@ -404,6 +433,7 @@ Project Link: https://github.com/KuznetsovKarazin/cnn-kan-image
 
 Original KAN-based person detection idea:
 https://github.com/KuznetsovKarazin/kan-image-iot
+(branch v2)
 
 Visual Wake Words utilities:
 https://github.com/Mxbonn/visualwakewords
